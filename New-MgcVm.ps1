@@ -1,0 +1,585 @@
+#Requires -Version 7.3
+<#
+.SYNOPSIS
+    Criação interativa de VMs na Magalu Cloud (MGC) via CLI "mgc".
+
+.DESCRIPTION
+    Menu interativo para:
+      - Criar VM (nome, VPC, subnet, security group, imagem, machine type/shape,
+        IP público, chave SSH e zona de disponibilidade opcionais)
+      - Listar VMs, imagens, machine types, VPCs, subnets, security groups e chaves SSH
+      - Trocar de região
+
+    Toda operação de listagem é [LEITURA]. A criação de VM é [BAIXO IMPACTO]
+    (não causa indisponibilidade, mas gera custo; rollback = excluir a VM criada).
+
+.PARAMETER Region
+    Região MGC inicial: br-se1 (padrão), br-ne1 ou br-mgl1. Pode ser trocada no menu.
+
+.PARAMETER DryRun
+    Monta e exibe o comando de criação, mas NÃO executa.
+
+.PARAMETER NoWait
+    Não acompanha o status da VM após o create.
+
+.PARAMETER UseApiKeyEnv
+    Usa a API key da variável de ambiente MGC_API_KEY (--api-key) em vez da sessão
+    do "mgc auth login". A chave nunca é exibida (é mascarada no log/tela).
+
+.PARAMETER WaitTimeoutMinutes
+    Tempo máximo acompanhando o status da VM até "running". Padrão: 10.
+
+.EXAMPLE
+    pwsh ./New-MgcVm.ps1
+.EXAMPLE
+    pwsh ./New-MgcVm.ps1 -Region br-ne1 -DryRun
+
+.NOTES
+    Pré-requisitos:
+      - PowerShell 7.3+ (necessário para passar JSON como argumento ao mgc sem perder aspas)
+      - CLI mgc instalada e no PATH
+      - Autenticado: "mgc auth login" (ou -UseApiKeyEnv com $env:MGC_API_KEY)
+    Repositório: https://github.com/douglasres/create-vm-mgc
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('br-se1', 'br-ne1', 'br-mgl1')]
+    [string]$Region = 'br-se1',
+    [switch]$DryRun,
+    [switch]$NoWait,
+    [switch]$UseApiKeyEnv,
+    [ValidateRange(1, 60)]
+    [int]$WaitTimeoutMinutes = 10
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+# Garante que JSON passado como argumento chegue intacto ao executável nativo
+$PSNativeCommandArgumentPassing = 'Standard'
+
+$script:Region  = $Region
+$script:Regions = @('br-se1', 'br-ne1', 'br-mgl1')
+
+#region ── Utilitários de saída ───────────────────────────────────────────────
+
+function Write-Title([string]$Text) {
+    Write-Host ''
+    Write-Host ('═' * 70) -ForegroundColor DarkRed
+    Write-Host "  $Text" -ForegroundColor Red
+    Write-Host ('═' * 70) -ForegroundColor DarkRed
+}
+function Write-Info([string]$Text) { Write-Host "[i] $Text" -ForegroundColor Cyan }
+function Write-Ok([string]$Text)   { Write-Host "[OK] $Text" -ForegroundColor Green }
+function Write-Warn([string]$Text) { Write-Host "[!] $Text" -ForegroundColor Yellow }
+function Write-Err([string]$Text)  { Write-Host "[X] $Text" -ForegroundColor Red }
+
+class MgcCancelException : System.Exception {
+    MgcCancelException() : base('Operação cancelada pelo usuário.') {}
+}
+
+#endregion
+
+#region ── Wrapper da CLI mgc ─────────────────────────────────────────────────
+
+function Test-Prerequisites {
+    if (-not (Get-Command mgc -ErrorAction SilentlyContinue)) {
+        Write-Err 'CLI "mgc" não encontrada no PATH.'
+        Write-Host '    Instalação: https://docs.magalu.cloud/docs/devops-tools/cli-mgc/how-to/download-and-install'
+        exit 1
+    }
+    if ($UseApiKeyEnv -and [string]::IsNullOrWhiteSpace($env:MGC_API_KEY)) {
+        Write-Err '-UseApiKeyEnv informado, mas $env:MGC_API_KEY está vazia.'
+        exit 1
+    }
+}
+
+function Get-GlobalArgs {
+    $g = @("--region=$script:Region", '-o', 'json', '--raw')
+    if ($UseApiKeyEnv) { $g += "--api-key=$($env:MGC_API_KEY)" }
+    return $g
+}
+
+function Format-CommandLine([string[]]$CliArgs) {
+    # Representação para exibição/log, com API key mascarada
+    $parts = foreach ($a in $CliArgs) {
+        $shown = $a -replace '^(--api-key=).+$', '$1********'
+        if ($shown -match '[\s"\[\]{}]') { "'" + $shown + "'" } else { $shown }
+    }
+    return 'mgc ' + ($parts -join ' ')
+}
+
+function Invoke-Mgc {
+    <#
+      Executa o mgc com saída JSON e retorna o objeto desserializado.
+      Lança exceção com o stderr da CLI quando o exit code != 0.
+    #>
+    param([Parameter(Mandatory)][string[]]$CliArgs)
+
+    $full    = @($CliArgs) + (Get-GlobalArgs)
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+        Write-Verbose (Format-CommandLine $full)
+        $stdout = & mgc @full 2> $errFile
+        $code   = $LASTEXITCODE
+        $stderr = (Get-Content -Raw -LiteralPath $errFile -ErrorAction SilentlyContinue)
+    }
+    finally {
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($code -ne 0) {
+        $msg = if ($stderr) { $stderr.Trim() } else { ($stdout -join "`n").Trim() }
+        if ($msg -match '(?i)401|unauthori|not logged|login|token') {
+            $msg += "`n    → Sessão expirada/ausente? Rode: mgc auth login"
+        }
+        throw "mgc retornou código $code`n    Comando: $(Format-CommandLine $full)`n    $msg"
+    }
+
+    $text = ($stdout -join "`n").Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    # -NoEnumerate + vírgula: preserva arrays (inclusive de 1 item) sem desenrolar no pipeline
+    try   { $obj = ConvertFrom-Json -InputObject $text -Depth 50 -NoEnumerate }
+    catch { throw "Saída do mgc não é JSON válido:`n$text" }
+    return , $obj
+}
+
+function Get-Items {
+    <#
+      Normaliza respostas de listagem. A API pode devolver array puro ou objeto
+      envelope ({ "images": [...], "meta": {...} }). Retorna sempre um array.
+    #>
+    param($Response)
+    if ($null -eq $Response) { return , @() }
+    if ($Response -is [array]) { return , $Response }
+    $arrayProp = $Response.PSObject.Properties |
+        Where-Object { $_.Value -is [array] } |
+        Select-Object -First 1
+    if ($arrayProp) { return , @($arrayProp.Value) }
+    return , @($Response)
+}
+
+function Get-Prop {
+    <# Retorna o primeiro valor não-nulo entre vários caminhos (aceita "a.b.c"). #>
+    param($Object, [string[]]$Paths, $Default = '')
+    foreach ($p in $Paths) {
+        $cur = $Object
+        foreach ($seg in $p.Split('.')) {
+            if ($null -eq $cur) { break }
+            $prop = $cur.PSObject.Properties[$seg]
+            $cur  = if ($prop) { $prop.Value } else { $null }
+        }
+        if ($null -ne $cur -and "$cur" -ne '') { return $cur }
+    }
+    return $Default
+}
+
+#endregion
+
+#region ── Coleta de dados (todas [LEITURA]) ──────────────────────────────────
+
+function Get-MgcInstances    { Get-Items (Invoke-Mgc @('virtual-machine', 'instances', 'list')) }
+function Get-MgcImages       { Get-Items (Invoke-Mgc @('virtual-machine', 'images', 'list')) }
+function Get-MgcMachineTypes { Get-Items (Invoke-Mgc @('virtual-machine', 'machine-types', 'list')) }
+function Get-MgcVpcs         { Get-Items (Invoke-Mgc @('network', 'vpcs', 'list')) }
+function Get-MgcSubnets([string]$VpcId) {
+    Get-Items (Invoke-Mgc @('network', 'vpcs', 'subnets', 'list', "--vpc-id=$VpcId"))
+}
+function Get-MgcSecurityGroups { Get-Items (Invoke-Mgc @('network', 'security-groups', 'list')) }
+function Get-MgcSshKeys        { Get-Items (Invoke-Mgc @('profile', 'ssh-keys', 'list')) }
+
+#endregion
+
+#region ── Projeções de exibição (colunas por recurso) ────────────────────────
+
+$script:Views = @{
+    Instance = {
+        param($o)
+        [ordered]@{
+            Nome        = Get-Prop $o 'name'
+            Status      = Get-Prop $o 'status', 'state'
+            MachineType = Get-Prop $o 'machine_type.name', 'machine_type.id'
+            Imagem      = Get-Prop $o 'image.name', 'image.id'
+            AZ          = Get-Prop $o 'availability_zone'
+            Id          = Get-Prop $o 'id'
+        }
+    }
+    Image = {
+        param($o)
+        [ordered]@{
+            Nome       = Get-Prop $o 'name'
+            Plataforma = Get-Prop $o 'platform', 'os'
+            Versao     = Get-Prop $o 'version'
+            Status     = Get-Prop $o 'status'
+            Id         = Get-Prop $o 'id'
+        }
+    }
+    MachineType = {
+        param($o)
+        $ramMb = Get-Prop $o 'ram' 0
+        [ordered]@{
+            Nome    = Get-Prop $o 'name'
+            vCPU    = Get-Prop $o 'vcpus'
+            'RAM GB'= if ($ramMb) { [math]::Round([double]$ramMb / 1024, 1) } else { '' }
+            'Disco GB' = Get-Prop $o 'disk'
+            GPU     = Get-Prop $o 'gpu' 0
+            Status  = Get-Prop $o 'status'
+            Id      = Get-Prop $o 'id'
+        }
+    }
+    Vpc = {
+        param($o)
+        [ordered]@{
+            Nome    = Get-Prop $o 'name'
+            Default = Get-Prop $o 'is_default' ''
+            Status  = Get-Prop $o 'status'
+            Id      = Get-Prop $o 'id'
+        }
+    }
+    Subnet = {
+        param($o)
+        [ordered]@{
+            Nome = Get-Prop $o 'name'
+            CIDR = Get-Prop $o 'cidr_block', 'cidr'
+            Zona = Get-Prop $o 'zone', 'availability_zone'
+            IPv  = Get-Prop $o 'ip_version'
+            Id   = Get-Prop $o 'id'
+        }
+    }
+    SecurityGroup = {
+        param($o)
+        [ordered]@{
+            Nome      = Get-Prop $o 'name'
+            Descricao = Get-Prop $o 'description'
+            Id        = Get-Prop $o 'id'
+        }
+    }
+    SshKey = {
+        param($o)
+        [ordered]@{
+            Nome = Get-Prop $o 'name'
+            Tipo = Get-Prop $o 'key_type'
+            Id   = Get-Prop $o 'id'
+        }
+    }
+}
+
+function Show-List {
+    param([object[]]$Items, [string]$View, [string]$Title)
+    Write-Title "$Title  (região: $script:Region)"
+    if (-not $Items -or $Items.Count -eq 0) { Write-Warn 'Nenhum item encontrado.'; return }
+    $proj = $script:Views[$View]
+    $i = 0
+    $rows = foreach ($it in $Items) {
+        $i++
+        $h = [ordered]@{ '#' = $i }
+        (& $proj $it).GetEnumerator() | ForEach-Object { $h[$_.Key] = $_.Value }
+        [pscustomobject]$h
+    }
+    $rows | Format-Table -AutoSize | Out-Host
+    Write-Info "$($Items.Count) item(ns)."
+}
+
+#endregion
+
+#region ── Seleção interativa ─────────────────────────────────────────────────
+
+function Select-Item {
+    <#
+      Lista numerada com filtro por texto.
+        número   → seleciona
+        texto    → filtra (contém, em qualquer coluna)
+        Enter    → limpa filtro (ou pula, se -Optional)
+        q        → cancela a criação
+      -Multi aceita "1,3,5".
+    #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        [Parameter(Mandatory)][string]$View,
+        [Parameter(Mandatory)][string]$Title,
+        [switch]$Optional,
+        [switch]$Multi
+    )
+    if ($Items.Count -eq 0) {
+        if ($Optional) { Write-Warn "$Title : nenhum item disponível, pulando."; return $null }
+        throw "Nenhum item disponível para '$Title'."
+    }
+
+    $proj   = $script:Views[$View]
+    $filter = ''
+    while ($true) {
+        $visible = @(
+            foreach ($it in $Items) {
+                $row = & $proj $it
+                if ($filter -and -not (($row.Values -join ' ') -match [regex]::Escape($filter))) { continue }
+                [pscustomobject]@{ Item = $it; Row = $row }
+            }
+        )
+
+        Write-Title ($Title + $(if ($filter) { "  [filtro: '$filter']" } else { '' }))
+        $i = 0
+        $visible | ForEach-Object {
+            $i++
+            $h = [ordered]@{ '#' = $i }
+            $_.Row.GetEnumerator() | ForEach-Object { $h[$_.Key] = $_.Value }
+            [pscustomobject]$h
+        } | Format-Table -AutoSize | Out-Host
+
+        $hint = @('número' + $(if ($Multi) { '(s) separados por vírgula' } else { '' }), 'texto=filtrar')
+        $hint += if ($Optional) { 'Enter=pular' } else { 'Enter=limpar filtro' }
+        $hint += 'q=cancelar'
+        $ans = (Read-Host ("Escolha [" + ($hint -join ' | ') + "]")).Trim()
+
+        if ($ans -eq 'q') { throw [MgcCancelException]::new() }
+        if ($ans -eq '') {
+            if ($filter) { $filter = ''; continue }
+            if ($Optional) { return $null }
+            continue
+        }
+
+        $tokens = $ans -split '\s*,\s*'
+        if ($tokens | Where-Object { $_ -notmatch '^\d+$' }) {
+            if ($Multi -and ($tokens.Count -gt 1)) { Write-Warn 'Use apenas números na seleção múltipla.'; continue }
+            $filter = $ans; continue
+        }
+        if (-not $Multi -and $tokens.Count -gt 1) { Write-Warn 'Selecione apenas um item.'; continue }
+
+        $picked = foreach ($t in $tokens) {
+            $n = [int]$t
+            if ($n -lt 1 -or $n -gt $visible.Count) { $null } else { $visible[$n - 1].Item }
+        }
+        if ($picked -contains $null -or -not $picked) { Write-Warn 'Número fora da lista.'; continue }
+        if ($Multi) { return , @($picked) } else { return $picked }
+    }
+}
+
+function Read-YesNo([string]$Question, [bool]$Default = $false) {
+    $suffix = if ($Default) { '[S/n]' } else { '[s/N]' }
+    while ($true) {
+        $a = (Read-Host "$Question $suffix").Trim().ToLower()
+        if ($a -eq '')                 { return $Default }
+        if ($a -in 's', 'sim', 'y')    { return $true }
+        if ($a -in 'n', 'nao', 'não')  { return $false }
+        if ($a -eq 'q')                { throw [MgcCancelException]::new() }
+    }
+}
+
+#endregion
+
+#region ── Criação da VM ([BAIXO IMPACTO]) ────────────────────────────────────
+
+function Read-VmName([object[]]$ExistingInstances) {
+    $existing = @($ExistingInstances | ForEach-Object { Get-Prop $_ 'name' })
+    while ($true) {
+        $name = (Read-Host 'Nome da VM (minúsculas, números e hífen; q=cancelar)').Trim()
+        if ($name -eq 'q') { throw [MgcCancelException]::new() }
+        # Padrão DNS/hostname: evita problema de hostname no SO e em automações
+        if ($name -notmatch '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') {
+            Write-Warn 'Nome inválido. Use 1-63 caracteres: a-z, 0-9 e "-" (sem começar/terminar com "-").'
+            continue
+        }
+        if ($existing -contains $name) {
+            Write-Warn "Já existe VM '$name' nesta região."
+            if (-not (Read-YesNo 'Usar mesmo assim?')) { continue }
+        }
+        return $name
+    }
+}
+
+function Wait-VmRunning([string]$InstanceId) {
+    $deadline = (Get-Date).AddMinutes($WaitTimeoutMinutes)
+    $last = ''
+    Write-Info "Acompanhando status (timeout $WaitTimeoutMinutes min, Ctrl+C interrompe só o acompanhamento)..."
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $vm = Invoke-Mgc @('virtual-machine', 'instances', 'get', $InstanceId)
+        }
+        catch {
+            Write-Warn "Falha ao consultar status: $($_.Exception.Message)"
+            Start-Sleep -Seconds 10; continue
+        }
+        $status = "$(Get-Prop $vm 'status', 'state')"
+        if ($status -ne $last) { Write-Host ("  {0:HH:mm:ss}  status = {1}" -f (Get-Date), $status); $last = $status }
+        if ($status -match '(?i)^running$') { return $vm }
+        if ($status -match '(?i)error|fail') { Write-Err "VM entrou em estado '$status'."; return $vm }
+        Start-Sleep -Seconds 10
+    }
+    Write-Warn "Timeout atingido. Último status: '$last'. Verifique no console/CLI."
+    return $null
+}
+
+function New-MgcVmInteractive {
+    Write-Title "Criar nova VM  (região: $script:Region)"
+
+    Write-Info 'Carregando VMs existentes...'
+    $instances = Get-MgcInstances
+    $name = Read-VmName $instances
+
+    Write-Info 'Carregando VPCs...'
+    $vpc = Select-Item -Items (Get-MgcVpcs) -View Vpc -Title 'Selecione a VPC'
+
+    Write-Info 'Carregando subnets da VPC...'
+    $subnet = Select-Item -Items (Get-MgcSubnets (Get-Prop $vpc 'id')) -View Subnet -Title "Selecione a subnet (VPC: $(Get-Prop $vpc 'name'))"
+
+    Write-Info 'Carregando security groups...'
+    $sgs = Select-Item -Items (Get-MgcSecurityGroups) -View SecurityGroup -Title 'Selecione o(s) security group(s)' -Multi
+
+    Write-Info 'Carregando imagens...'
+    $images = @((Get-MgcImages) | Where-Object { (Get-Prop $_ 'status') -notmatch '(?i)deprecated|deleted' })
+    $image = Select-Item -Items $images -View Image -Title 'Selecione a imagem (dica: digite "ubuntu" ou "windows" para filtrar)'
+
+    Write-Info 'Carregando machine types (shapes)...'
+    $mts = @((Get-MgcMachineTypes) | Where-Object { (Get-Prop $_ 'status') -notmatch '(?i)deprecated|deleted' })
+    $mt = Select-Item -Items $mts -View MachineType -Title 'Selecione o machine type (shape)'
+
+    $publicIp = Read-YesNo 'Associar IP público?' $false
+
+    $isWindows = (Get-Prop $image 'platform', 'name') -match '(?i)windows'
+    $sshKey = $null
+    if (-not $isWindows) {
+        Write-Info 'Carregando chaves SSH (imagens Linux normalmente exigem chave)...'
+        try   { $sshKey = Select-Item -Items (Get-MgcSshKeys) -View SshKey -Title 'Selecione a chave SSH' -Optional }
+        catch [MgcCancelException] { throw }
+        catch { Write-Warn "Não foi possível listar chaves SSH: $($_.Exception.Message)" }
+    }
+
+    $suggestedAz = "$(Get-Prop $subnet 'zone', 'availability_zone')"
+    $azPrompt = if ($suggestedAz) { "Zona de disponibilidade [Enter=$suggestedAz | '-'=automática]" } else { 'Zona de disponibilidade (ex.: br-se1-a) [Enter=automática]' }
+    $az = (Read-Host $azPrompt).Trim()
+    if ($az -eq '' -and $suggestedAz) { $az = $suggestedAz }
+    if ($az -eq '-') { $az = '' }
+
+    # ── Monta argumentos ────────────────────────────────────────────────────
+    $subnetsJson = ConvertTo-Json -Compress -InputObject @(@{ id = (Get-Prop $subnet 'id') })
+    $sgJson      = ConvertTo-Json -Compress -InputObject @($sgs | ForEach-Object { @{ id = (Get-Prop $_ 'id') } })
+
+    $createArgs = @(
+        'virtual-machine', 'instances', 'create',
+        "--name=$name",
+        "--image.id=$(Get-Prop $image 'id')",
+        "--machine-type.id=$(Get-Prop $mt 'id')",
+        "--network.vpc.id=$(Get-Prop $vpc 'id')",
+        "--network.interface.subnets=$subnetsJson",
+        "--network.interface.security-groups=$sgJson",
+        "--network.associate-public-ip=$($publicIp.ToString().ToLower())"
+    )
+    if ($sshKey) { $createArgs += "--ssh-key-name=$(Get-Prop $sshKey 'name')" }
+    if ($az)     { $createArgs += "--availability-zone=$az" }
+
+    # ── Resumo e confirmação ────────────────────────────────────────────────
+    Write-Title 'Resumo  [BAIXO IMPACTO — gera custo; rollback = excluir a VM]'
+    [pscustomobject][ordered]@{
+        'Região'          = $script:Region
+        'Nome'            = $name
+        'VPC'             = "$(Get-Prop $vpc 'name') ($(Get-Prop $vpc 'id'))"
+        'Subnet'          = "$(Get-Prop $subnet 'name') $(Get-Prop $subnet 'cidr_block','cidr') ($(Get-Prop $subnet 'id'))"
+        'Security groups' = (@($sgs | ForEach-Object { Get-Prop $_ 'name' }) -join ', ')
+        'Imagem'          = "$(Get-Prop $image 'name') ($(Get-Prop $image 'id'))"
+        'Machine type'    = (& $script:Views.MachineType $mt | ForEach-Object { "$($_.Nome) — $($_.vCPU) vCPU / $($_.'RAM GB') GB RAM / $($_.'Disco GB') GB disco" })
+        'IP público'      = $publicIp
+        'Chave SSH'       = $(if ($sshKey) { Get-Prop $sshKey 'name' } else { '(nenhuma)' })
+        'Zona'            = $(if ($az) { $az } else { '(automática)' })
+    } | Format-List | Out-Host
+
+    Write-Host 'Comando:' -ForegroundColor DarkGray
+    Write-Host ('  ' + (Format-CommandLine (@($createArgs) + (Get-GlobalArgs)))) -ForegroundColor DarkGray
+
+    if ($DryRun) { Write-Warn 'DryRun ativo: nada foi criado.'; return }
+    if (-not (Read-YesNo 'Confirmar criação da VM?' $false)) { Write-Warn 'Criação abortada.'; return }
+
+    # ── Execução ────────────────────────────────────────────────────────────
+    $result = Invoke-Mgc $createArgs
+    $id = "$(Get-Prop $result 'id')"
+    if (-not $id) {
+        Write-Warn 'Create executado, mas o ID não veio na resposta:'
+        $result | ConvertTo-Json -Depth 10 | Out-Host
+        return
+    }
+    Write-Ok "VM '$name' solicitada. ID: $id"
+    Write-Host "    Rollback: mgc virtual-machine instances delete $id --region=$script:Region" -ForegroundColor DarkGray
+
+    if (-not $NoWait) {
+        $vm = Wait-VmRunning $id
+        if ($vm) {
+            Write-Title 'Detalhes da VM'
+            $vm | ConvertTo-Json -Depth 10 | Out-Host
+        }
+    }
+}
+
+#endregion
+
+#region ── Menu ───────────────────────────────────────────────────────────────
+
+function Show-Menu {
+    Write-Title "MGC — Gerenciador de VMs   |   Região: $script:Region$(if ($DryRun) { '   |   DRY-RUN' })"
+    @(
+        '  1) Criar VM',
+        '  2) Listar VMs',
+        '  3) Listar imagens',
+        '  4) Listar machine types (shapes)',
+        '  5) Listar VPCs',
+        '  6) Listar subnets de uma VPC',
+        '  7) Listar security groups',
+        '  8) Listar chaves SSH',
+        '  9) Trocar região',
+        '  0) Sair'
+    ) | ForEach-Object { Write-Host $_ }
+}
+
+function Invoke-MenuAction([string]$Choice) {
+    switch ($Choice) {
+        '1' { New-MgcVmInteractive }
+        '2' { Show-List (Get-MgcInstances)      Instance      'VMs' }
+        '3' { Show-List (Get-MgcImages)         Image         'Imagens' }
+        '4' { Show-List (Get-MgcMachineTypes)   MachineType   'Machine types (shapes)' }
+        '5' { Show-List (Get-MgcVpcs)           Vpc           'VPCs' }
+        '6' {
+            $vpc = Select-Item -Items (Get-MgcVpcs) -View Vpc -Title 'Selecione a VPC'
+            Show-List (Get-MgcSubnets (Get-Prop $vpc 'id')) Subnet "Subnets da VPC $(Get-Prop $vpc 'name')"
+        }
+        '7' { Show-List (Get-MgcSecurityGroups) SecurityGroup 'Security groups' }
+        '8' { Show-List (Get-MgcSshKeys)        SshKey        'Chaves SSH' }
+        '9' {
+            Write-Host ("Regiões: " + ($script:Regions -join ', '))
+            $r = (Read-Host "Nova região [Enter=$script:Region]").Trim()
+            if ($r -eq '') { return }
+            if ($script:Regions -contains $r) { $script:Region = $r; Write-Ok "Região alterada para $r." }
+            else { Write-Warn "Região inválida: $r" }
+        }
+        default { Write-Warn 'Opção inválida.' }
+    }
+}
+
+#endregion
+
+#region ── Main ───────────────────────────────────────────────────────────────
+
+Test-Prerequisites
+
+$logDir = Join-Path $PSScriptRoot 'logs'
+New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+$logFile = Join-Path $logDir ("mgc-vm_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
+Start-Transcript -Path $logFile -Append | Out-Null
+
+try {
+    while ($true) {
+        Show-Menu
+        $choice = (Read-Host 'Opção').Trim()
+        if ($choice -eq '0') { break }
+        try {
+            Invoke-MenuAction $choice
+        }
+        catch [MgcCancelException] {
+            Write-Warn $_.Exception.Message
+        }
+        catch {
+            Write-Err $_.Exception.Message
+        }
+    }
+}
+finally {
+    Stop-Transcript | Out-Null
+    Write-Info "Log da sessão: $logFile"
+}
+
+#endregion

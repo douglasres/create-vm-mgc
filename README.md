@@ -1,0 +1,97 @@
+# create-vm-mgc
+
+Script PowerShell interativo para **criar e consultar VMs na Magalu Cloud (MGC)** usando a CLI oficial `mgc`.
+
+## Classificação
+
+| Ação | Classificação | Rollback |
+|---|---|---|
+| Listagens (VMs, imagens, machine types, VPCs, subnets, SGs, chaves SSH) | [LEITURA] | — |
+| Criar VM | [BAIXO IMPACTO] — sem indisponibilidade, **gera custo** | `mgc virtual-machine instances delete <id> --region=<região>` (o script imprime o comando pronto) |
+
+## Pré-requisitos
+
+| Item | Detalhe |
+|---|---|
+| PowerShell | **7.3+** (`pwsh`). Obrigatório: o script passa JSON como argumento ao `mgc`; no Windows PowerShell 5.1 as aspas são removidas e o create falha |
+| CLI `mgc` | Instalada e no PATH — [docs](https://docs.magalu.cloud/docs/devops-tools/cli-mgc/how-to/download-and-install) |
+| Autenticação | `mgc auth login` (padrão) **ou** `-UseApiKeyEnv` com `$env:MGC_API_KEY`. Nunca grave a chave no script/repositório |
+| Permissão | Usuário/API key com permissão de leitura em Network/VM e criação de instâncias no tenant |
+
+## Uso
+
+```powershell
+# Onde executar: estação do operador, pwsh, usuário logado no mgc
+pwsh ./New-MgcVm.ps1                      # região padrão br-se1
+pwsh ./New-MgcVm.ps1 -Region br-ne1
+pwsh ./New-MgcVm.ps1 -DryRun              # monta e mostra o comando, não cria
+pwsh ./New-MgcVm.ps1 -NoWait              # não acompanha o status após o create
+pwsh ./New-MgcVm.ps1 -UseApiKeyEnv        # usa $env:MGC_API_KEY (mascarada em tela/log)
+pwsh ./New-MgcVm.ps1 -Verbose             # mostra cada comando mgc executado
+```
+
+### Menu
+
+```
+1) Criar VM
+2) Listar VMs
+3) Listar imagens
+4) Listar machine types (shapes)
+5) Listar VPCs
+6) Listar subnets de uma VPC
+7) Listar security groups
+8) Listar chaves SSH
+9) Trocar região
+0) Sair
+```
+
+### Fluxo de criação
+
+1. **Nome** — validado no padrão hostname (`a-z`, `0-9`, `-`, até 63 caracteres); avisa se já existir VM com o mesmo nome na região.
+2. **VPC** → 3. **Subnet** (somente as da VPC escolhida) → 4. **Security group(s)** (seleção múltipla: `1,3`).
+5. **Imagem** (oculta deprecated) → 6. **Machine type / shape** (vCPU, RAM GB, disco GB, GPU).
+7. **IP público** (padrão: não).
+8. **Chave SSH** (somente para imagens não-Windows; opcional).
+9. **Zona de disponibilidade** — sugere a zona da subnet quando a API informa; `-` = automática.
+10. **Resumo + comando completo** → confirmação explícita (padrão: **não**).
+11. Acompanha o status até `running` (timeout configurável via `-WaitTimeoutMinutes`, padrão 10) e imprime os detalhes da VM.
+
+Em qualquer lista: **número** seleciona, **texto** filtra (ex.: `ubuntu`, `windows`, `BV2`), **Enter** limpa o filtro, **q** cancela a criação e volta ao menu.
+
+### Comando gerado (exemplo)
+
+```bash
+mgc virtual-machine instances create \
+  --name=app-01 \
+  --image.id=<image-id> \
+  --machine-type.id=<machine-type-id> \
+  --network.vpc.id=<vpc-id> \
+  --network.interface.subnets='[{"id":"<subnet-id>"}]' \
+  --network.interface.security-groups='[{"id":"<sg-id>"}]' \
+  --network.associate-public-ip=false \
+  --ssh-key-name=<chave> \
+  --availability-zone=br-se1-a \
+  --region=br-se1 -o json --raw
+```
+
+## Logs
+
+Cada sessão gera transcript em `./logs/mgc-vm_<data_hora>.log` (pasta ignorada pelo Git). A API key, se usada, aparece mascarada.
+
+## Pontos de atenção
+
+| Ponto | Impacto | Mitigação |
+|---|---|---|
+| Paginação das listagens | Tenants com muitos recursos podem receber lista parcial (limite padrão da API) | Use o filtro por texto; se faltar item, valide com `mgc ... list --help` e ajuste o limite |
+| Campos da API variam por versão da CLI | Alguma coluna pode aparecer vazia | O script lê campos de forma tolerante; o ID sempre é exibido |
+| Imagens Linux sem chave SSH | VM sobe sem acesso | Cadastre a chave antes: `mgc profile ssh-keys create` |
+| Sessão `mgc` expirada | Erro 401 | O script detecta e orienta `mgc auth login` |
+| Cota do tenant / créditos | Create falha com erro da API | Mensagem do `mgc` é exibida integralmente |
+
+## Checkpoint pós-criação
+
+| Resultado | Ação |
+|---|---|
+| Status `running` | Validar acesso (SSH/RDP) e regras do security group |
+| Status `error`/`failed` | Coletar o JSON exibido, excluir a VM (comando de rollback impresso) e reabrir com outro shape/zona |
+| Timeout sem `running` | Consultar `mgc virtual-machine instances get <id>`; se 30 min sem evolução → excluir e recriar |
