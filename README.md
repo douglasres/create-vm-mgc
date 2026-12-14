@@ -54,6 +54,7 @@ cd C:\mgc
 | `O termo 'pwsh' não é reconhecido` | PowerShell 7 não instalado | Não é necessário: execute `.\New-MgcVm.ps1` direto no 5.1 |
 | `mgc` não encontrado | `mgc.exe` fora do PATH e fora da pasta atual | Executar de dentro da pasta do `mgc.exe` ou adicioná-la ao PATH |
 | Lista com linha em branco / colunas vazias | Formato de resposta da API diferente do esperado | Rodar com `-DebugJson` e ajustar os campos nas *Views* do script |
+| `WARNING: You are creating a volume WITHOUT encryption ... user denied` | A CLI faz um prompt próprio, que fica invisível com a saída capturada e é negado | Corrigido: após a confirmação no script, os comandos de criação/attach vão com `--no-confirm` |
 | Erro 401 / token | Sessão do `mgc` expirada | `mgc auth login` |
 | Parse error com caracteres estranhos (`â€”`) | Arquivo salvo sem BOM (copiado/colado ou editado em editor que remove BOM) | Baixar de novo pelo passo 1; ao editar, salvar como **UTF-8 com BOM** |
 
@@ -131,7 +132,7 @@ Em qualquer lista: **número** seleciona, **texto** filtra (ex.: `ubuntu`, `wind
 2. **Nome** — 3 a 50 caracteres (`a-z`, `0-9`, `-`); sugere `<vm>-data01`.
 3. **Tamanho em GB** — mínimo 10; pede confirmação acima de 2048 GB.
 4. **Tipo de volume** — filtrado pelos tipos que atendem a AZ (quando a API informa).
-5. **Criptografia** (padrão: não).
+5. **Criptografia** — padrão: **sim** (política recomendada pela MGC); se escolher não, o script alerta.
 6. **Resumo + comandos** → confirmação (padrão: **não**).
 7. Cria o volume, aguarda `state=available`, executa o **attach** e aguarda `in-use`.
 8. Mostra o rollback (`detach` / `delete`) e o próximo passo dentro do SO (inicializar/formatar o disco).

@@ -126,9 +126,16 @@ function Invoke-Mgc {
       Executa o mgc com saída JSON e retorna o objeto desserializado.
       Lança exceção com o stderr da CLI quando o exit code != 0.
     #>
-    param([Parameter(Mandatory)][string[]]$CliArgs)
+    param(
+        [Parameter(Mandatory)][string[]]$CliArgs,
+        # Pula prompts da própria CLI (ex.: aviso de volume sem criptografia).
+        # Usar SÓ depois da confirmação explícita no script: com a saída capturada,
+        # o prompt do mgc não aparece e é respondido como "não" (user denied).
+        [switch]$NoConfirm
+    )
 
     $full = @($CliArgs) + (Get-GlobalArgs)
+    if ($NoConfirm) { $full += '--no-confirm' }
     Write-Verbose (Format-CommandLine $full)
 
     # Windows PowerShell 5.1 / pwsh < 7.3 removem aspas internas ao chamar executável nativo.
@@ -396,7 +403,7 @@ function Select-Item {
         $hint = @('número' + $(if ($Multi) { '(s) separados por vírgula' } else { '' }), 'texto=filtrar')
         $hint += if ($Optional) { 'Enter=pular' } else { 'Enter=limpar filtro' }
         $hint += 'q=cancelar'
-        $ans = (Read-Host ("Escolha [" + ($hint -join ' | ') + "]")).Trim()
+        $ans = ([string](Read-Host ("Escolha [" + ($hint -join ' | ') + "]"))).Trim()
 
         if ($ans -eq 'q') { throw [MgcCancelException]::new() }
         if ($ans -eq '') {
@@ -424,7 +431,7 @@ function Select-Item {
 function Read-YesNo([string]$Question, [bool]$Default = $false) {
     $suffix = if ($Default) { '[S/n]' } else { '[s/N]' }
     while ($true) {
-        $a = (Read-Host "$Question $suffix").Trim().ToLower()
+        $a = ([string](Read-Host "$Question $suffix")).Trim().ToLower()
         if ($a -eq '')                 { return $Default }
         if ($a -in 's', 'sim', 'y')    { return $true }
         if ($a -in 'n', 'nao', 'não')  { return $false }
@@ -439,7 +446,7 @@ function Read-YesNo([string]$Question, [bool]$Default = $false) {
 function Read-VmName([object[]]$ExistingInstances) {
     $existing = @($ExistingInstances | ForEach-Object { Get-Prop $_ 'name' })
     while ($true) {
-        $name = (Read-Host 'Nome da VM (minúsculas, números e hífen; q=cancelar)').Trim()
+        $name = ([string](Read-Host 'Nome da VM (minúsculas, números e hífen; q=cancelar)')).Trim()
         if ($name -eq 'q') { throw [MgcCancelException]::new() }
         # Padrão DNS/hostname: evita problema de hostname no SO e em automações
         if ($name -notmatch '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') {
@@ -513,7 +520,7 @@ function New-MgcVmInteractive {
 
     $suggestedAz = "$(Get-Prop $subnet 'zone', 'availability_zone')"
     $azPrompt = if ($suggestedAz) { "Zona de disponibilidade [Enter=$suggestedAz | '-'=automática]" } else { 'Zona de disponibilidade (ex.: br-se1-a) [Enter=automática]' }
-    $az = (Read-Host $azPrompt).Trim()
+    $az = ([string](Read-Host $azPrompt)).Trim()
     if ($az -eq '' -and $suggestedAz) { $az = $suggestedAz }
     if ($az -eq '-') { $az = '' }
 
@@ -556,7 +563,7 @@ function New-MgcVmInteractive {
     if (-not (Read-YesNo 'Confirmar criação da VM?' $false)) { Write-Warn 'Criação abortada.'; return }
 
     # ── Execução ────────────────────────────────────────────────────────────
-    $result = Invoke-Mgc $createArgs
+    $result = Invoke-Mgc $createArgs -NoConfirm
     $id = "$(Get-Prop $result 'id')"
     if (-not $id) {
         Write-Warn 'Create executado, mas o ID não veio na resposta:'
@@ -617,7 +624,7 @@ function Read-VolumeName([object[]]$ExistingVolumes, [string]$Suggested) {
     while ($true) {
         $prompt = 'Nome do volume (3-50: a-z, 0-9, "-"; q=cancelar)'
         if ($Suggested) { $prompt += " [Enter=$Suggested]" }
-        $name = (Read-Host $prompt).Trim()
+        $name = ([string](Read-Host $prompt)).Trim()
         if ($name -eq 'q') { throw [MgcCancelException]::new() }
         if ($name -eq '' -and $Suggested) { $name = $Suggested }
         if ($name -notmatch '^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$') {
@@ -634,7 +641,7 @@ function Read-VolumeName([object[]]$ExistingVolumes, [string]$Suggested) {
 
 function Read-VolumeSize {
     while ($true) {
-        $a = (Read-Host 'Tamanho em GB (mínimo 10; q=cancelar)').Trim()
+        $a = ([string](Read-Host 'Tamanho em GB (mínimo 10; q=cancelar)')).Trim()
         if ($a -eq 'q') { throw [MgcCancelException]::new() }
         $n = 0
         if (-not [int]::TryParse($a, [ref]$n) -or $n -lt 10) { Write-Warn 'Informe um inteiro >= 10.'; continue }
@@ -665,7 +672,7 @@ function Invoke-VolumeAttach {
 
     Write-Info "Anexando '$(Get-Prop $Volume 'name')' → VM '$(Get-Prop $Vm 'name')'..."
     Write-Host ('  ' + (Format-CommandLine (@($attachArgs) + (Get-GlobalArgs)))) -ForegroundColor DarkGray
-    $null = Invoke-Mgc $attachArgs
+    $null = Invoke-Mgc $attachArgs -NoConfirm
 
     $vol = Wait-VolumeState -VolumeId $volId -TargetPattern '(?i)^in-use$|^attached' -Label 'ficar anexado (in-use)'
     if ($vol) { Write-Ok "Volume anexado à VM '$(Get-Prop $Vm 'name')'." }
@@ -698,7 +705,7 @@ function New-MgcVolumeInteractive {
         if (-not $az) { Write-Warn 'A API não retornou a AZ da VM.' }
     }
     if (-not $az) {
-        $az = (Read-Host 'Zona de disponibilidade do volume (ex.: br-se1-a) [Enter=automática]').Trim()
+        $az = ([string](Read-Host 'Zona de disponibilidade do volume (ex.: br-se1-a) [Enter=automática]')).Trim()
     }
 
     # 2) Nome e tamanho
@@ -720,7 +727,9 @@ function New-MgcVolumeInteractive {
     }
     $type = Select-Item -Items $types -View VolumeType -Title 'Selecione o tipo de volume'
 
-    $encrypted = Read-YesNo 'Volume criptografado?' $false
+    # Padrão = criptografado (política recomendada pela MGC)
+    $encrypted = Read-YesNo 'Volume criptografado? (recomendado)' $true
+    if (-not $encrypted) { Write-Warn 'Volume SEM criptografia: contraria a política recomendada da MGC.' }
 
     # ── Monta argumentos ────────────────────────────────────────────────────
     $createArgs = @(
@@ -730,7 +739,7 @@ function New-MgcVolumeInteractive {
         "--type.id=$(Get-Prop $type 'id')"
     )
     if ($az)        { $createArgs += "--availability-zone=$az" }
-    if ($encrypted) { $createArgs += '--encrypted=true' }
+    $createArgs += "--encrypted=$($encrypted.ToString().ToLower())"
 
     Write-Title 'Resumo  [BAIXO IMPACTO — gera custo; rollback = detach + delete]'
     [pscustomobject][ordered]@{
@@ -753,7 +762,7 @@ function New-MgcVolumeInteractive {
     if (-not (Read-YesNo 'Confirmar criação do volume?' $false)) { Write-Warn 'Criação abortada.'; return }
 
     # ── Execução ────────────────────────────────────────────────────────────
-    $result = Invoke-Mgc $createArgs
+    $result = Invoke-Mgc $createArgs -NoConfirm
     $volId = "$(Get-Prop $result 'id')"
     if (-not $volId) {
         Write-Warn 'Create executado, mas o ID não veio na resposta:'
@@ -844,7 +853,7 @@ function Invoke-MenuAction([string]$Choice) {
         '12' { Show-List (Get-MgcSshKeys)        SshKey        'Chaves SSH' }
         { $_ -in 'r', 'R' } {
             Write-Host ("Regiões: " + ($script:Regions -join ', '))
-            $r = (Read-Host "Nova região [Enter=$script:Region]").Trim()
+            $r = ([string](Read-Host "Nova região [Enter=$script:Region]")).Trim()
             if ($r -eq '') { return }
             if ($script:Regions -contains $r) { $script:Region = $r; Write-Ok "Região alterada para $r." }
             else { Write-Warn "Região inválida: $r" }
@@ -864,10 +873,20 @@ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $logFile = Join-Path $logDir ("mgc-vm_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
 Start-Transcript -Path $logFile -Append | Out-Null
 
+$nullReads = 0
 try {
     while ($true) {
         Show-Menu
-        $choice = (Read-Host 'Opção').Trim()
+        $in = Read-Host 'Opção'
+        if ($null -eq $in) {
+            # Console sem entrada (ex.: logo após um prompt interno do mgc). Evita loop infinito em EOF real.
+            $nullReads++
+            if ($nullReads -ge 3) { Write-Warn 'Entrada do console encerrada. Saindo.'; break }
+            continue
+        }
+        $nullReads = 0
+        $choice = $in.Trim()
+        if ($choice -eq '') { continue }
         if ($choice -eq '0') { break }
         try {
             Invoke-MenuAction $choice
