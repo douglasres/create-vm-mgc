@@ -6,8 +6,10 @@ Script PowerShell interativo para **criar e consultar VMs na Magalu Cloud (MGC)*
 
 | Ação | Classificação | Rollback |
 |---|---|---|
-| Listagens (VMs, imagens, machine types, VPCs, subnets, SGs, chaves SSH) | [LEITURA] | — |
+| Listagens (VMs, volumes, tipos de volume, imagens, machine types, VPCs, subnets, SGs, chaves SSH) | [LEITURA] | — |
 | Criar VM | [BAIXO IMPACTO] — sem indisponibilidade, **gera custo** | `mgc virtual-machine instances delete <id> --region=<região>` (o script imprime o comando pronto) |
+| Criar block storage | [BAIXO IMPACTO] — **gera custo** | `mgc block-storage volumes delete --id=<id> --region=<região>` |
+| Anexar volume a VM | [BAIXO IMPACTO] — hot attach, sem reboot | Desmontar no SO **antes**, depois `mgc block-storage volumes detach --id=<id> --region=<região>` |
 
 ## Pré-requisitos
 
@@ -88,16 +90,24 @@ Não altere a política em `-Scope LocalMachine`; se houver GPO definindo `AllSi
 ### Menu
 
 ```
-1) Criar VM
-2) Listar VMs
-3) Listar imagens
-4) Listar machine types (shapes)
-5) Listar VPCs
-6) Listar subnets de uma VPC
-7) Listar security groups
-8) Listar chaves SSH
-9) Trocar região
-0) Sair
+ VMs
+   1) Criar VM
+   2) Listar VMs
+ Block storage
+   3) Criar block storage (e anexar a uma VM)
+   4) Anexar volume existente a uma VM
+   5) Listar volumes
+   6) Listar tipos de volume
+ Catálogo e rede
+   7) Listar imagens
+   8) Listar machine types (shapes)
+   9) Listar VPCs
+  10) Listar subnets de uma VPC
+  11) Listar security groups
+  12) Listar chaves SSH
+
+   R) Trocar região
+   0) Sair
 ```
 
 ### Fluxo de criação
@@ -112,6 +122,32 @@ Não altere a política em `-Scope LocalMachine`; se houver GPO definindo `AllSi
 11. Acompanha o status até `running` (timeout configurável via `-WaitTimeoutMinutes`, padrão 10) e imprime os detalhes da VM.
 
 Em qualquer lista: **número** seleciona, **texto** filtra (ex.: `ubuntu`, `windows`, `BV2`), **Enter** limpa o filtro, **q** cancela a criação e volta ao menu.
+
+### Fluxo de block storage (opção 3)
+
+1. **VM de destino** — escolhida primeiro, porque define a **zona de disponibilidade** do volume (volume e VM precisam estar na mesma AZ). Enter = criar sem anexar (aí a AZ é perguntada).
+2. **Nome** — 3 a 50 caracteres (`a-z`, `0-9`, `-`); sugere `<vm>-data01`.
+3. **Tamanho em GB** — mínimo 10; pede confirmação acima de 2048 GB.
+4. **Tipo de volume** — filtrado pelos tipos que atendem a AZ (quando a API informa).
+5. **Criptografia** (padrão: não).
+6. **Resumo + comandos** → confirmação (padrão: **não**).
+7. Cria o volume, aguarda `state=available`, executa o **attach** e aguarda `in-use`.
+8. Mostra o rollback (`detach` / `delete`) e o próximo passo dentro do SO (inicializar/formatar o disco).
+
+A **opção 4** anexa um volume já existente: lista só volumes `available` e só VMs da mesma AZ do volume.
+
+```bash
+# Comandos gerados (exemplo)
+mgc block-storage volumes create --name=app-01-data01 --size=100 --type.id=<type-id> --availability-zone=br-se1-a --region=br-se1 -o json --raw
+mgc block-storage volumes attach --id=<volume-id> --virtual-machine-id=<vm-id> --region=br-se1 -o json --raw
+```
+
+Depois do attach o disco chega **cru** no SO:
+
+| SO | Próximo passo |
+|---|---|
+| Linux | `lsblk` → `mkfs.ext4 /dev/vdX` → `mount` → `/etc/fstab` com UUID (`blkid`) e `nofail` |
+| Windows | `Get-Disk \| Where PartitionStyle -eq RAW` → `Initialize-Disk` (GPT) → `New-Partition -UseMaximumSize -AssignDriveLetter` → `Format-Volume NTFS` |
 
 ### Comando gerado (exemplo)
 

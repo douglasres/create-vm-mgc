@@ -210,6 +210,8 @@ function Get-MgcSubnets([string]$VpcId) {
 }
 function Get-MgcSecurityGroups { Get-Items (Invoke-Mgc @('network', 'security-groups', 'list')) }
 function Get-MgcSshKeys        { Get-Items (Invoke-Mgc @('profile', 'ssh-keys', 'list')) }
+function Get-MgcVolumes        { Get-Items (Invoke-Mgc @('block-storage', 'volumes', 'list')) }
+function Get-MgcVolumeTypes    { Get-Items (Invoke-Mgc @('block-storage', 'volume-types', 'list')) }
 
 #endregion
 
@@ -283,6 +285,31 @@ $script:Views = @{
             Nome = Get-Prop $o 'name'
             Tipo = Get-Prop $o 'key_type'
             Id   = Get-Prop $o 'id'
+        }
+    }
+    Volume = {
+        param($o)
+        [ordered]@{
+            Nome        = Get-Prop $o 'name'
+            'GB'        = Get-Prop $o 'size'
+            Tipo        = Get-Prop $o 'type.name', 'type.disk_type', 'type.id'
+            Estado      = Get-Prop $o 'state'
+            Status      = Get-Prop $o 'status'
+            AZ          = Get-Prop $o 'availability_zone'
+            'VM anexada'= Get-Prop $o 'attachment.instance.name', 'attachment.instance.id'
+            Id          = Get-Prop $o 'id'
+        }
+    }
+    VolumeType = {
+        param($o)
+        $zones = Get-Prop $o 'availability_zones' @()
+        [ordered]@{
+            Nome   = Get-Prop $o 'name'
+            Disco  = Get-Prop $o 'disk_type'
+            IOPS   = Get-Prop $o 'iops.total', 'iops.read'
+            Zonas  = (@($zones) -join ', ')
+            Status = Get-Prop $o 'status'
+            Id     = Get-Prop $o 'id'
         }
     }
 }
@@ -532,38 +559,271 @@ function New-MgcVmInteractive {
 
 #endregion
 
+#region ── Block storage ([BAIXO IMPACTO]) ────────────────────────────────────
+
+function Wait-VolumeState {
+    <#
+      Acompanha o volume até "state" ou "status" casar com $TargetPattern.
+      MGC usa dois campos: state (available / in-use ...) e status (completed, attaching_* ...).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$VolumeId,
+        [Parameter(Mandatory)][string]$TargetPattern,
+        [Parameter(Mandatory)][string]$Label
+    )
+    $deadline = (Get-Date).AddMinutes($WaitTimeoutMinutes)
+    $last = ''
+    Write-Info "Aguardando volume $Label (timeout $WaitTimeoutMinutes min)..."
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $vol = Invoke-Mgc @('block-storage', 'volumes', 'get', "--id=$VolumeId")
+        }
+        catch {
+            Write-Warn "Falha ao consultar volume: $($_.Exception.Message)"
+            Start-Sleep -Seconds 5; continue
+        }
+        $state  = "$(Get-Prop $vol 'state')"
+        $status = "$(Get-Prop $vol 'status')"
+        $now = "state=$state status=$status"
+        if ($now -ne $last) { Write-Host ("  {0:HH:mm:ss}  {1}" -f (Get-Date), $now); $last = $now }
+        if ($state -match $TargetPattern -or $status -match $TargetPattern) { return $vol }
+        if ("$state $status" -match '(?i)error|fail') { Write-Err "Volume entrou em erro ($now)."; return $null }
+        Start-Sleep -Seconds 5
+    }
+    Write-Warn "Timeout. Último estado: $last"
+    return $null
+}
+
+function Read-VolumeName([object[]]$ExistingVolumes, [string]$Suggested) {
+    $existing = @($ExistingVolumes | ForEach-Object { Get-Prop $_ 'name' })
+    while ($true) {
+        $prompt = 'Nome do volume (3-50: a-z, 0-9, "-"; q=cancelar)'
+        if ($Suggested) { $prompt += " [Enter=$Suggested]" }
+        $name = (Read-Host $prompt).Trim()
+        if ($name -eq 'q') { throw [MgcCancelException]::new() }
+        if ($name -eq '' -and $Suggested) { $name = $Suggested }
+        if ($name -notmatch '^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$') {
+            Write-Warn 'Nome inválido. Use 3-50 caracteres: a-z, 0-9 e "-" (sem começar/terminar com "-").'
+            continue
+        }
+        if ($existing -contains $name) {
+            Write-Warn "Já existe volume '$name' nesta região."
+            if (-not (Read-YesNo 'Usar mesmo assim?')) { continue }
+        }
+        return $name
+    }
+}
+
+function Read-VolumeSize {
+    while ($true) {
+        $a = (Read-Host 'Tamanho em GB (mínimo 10; q=cancelar)').Trim()
+        if ($a -eq 'q') { throw [MgcCancelException]::new() }
+        $n = 0
+        if (-not [int]::TryParse($a, [ref]$n) -or $n -lt 10) { Write-Warn 'Informe um inteiro >= 10.'; continue }
+        if ($n -gt 2048 -and -not (Read-YesNo "$n GB é um volume grande (custo). Confirmar tamanho?")) { continue }
+        return $n
+    }
+}
+
+function Show-AttachGuidance([object]$Vm) {
+    $isWin = (Get-Prop $Vm 'image.platform', 'image.name') -match '(?i)windows'
+    Write-Host ''
+    Write-Info 'O disco anexado chega cru na VM. Próximo passo dentro do SO:'
+    if ($isWin) {
+        Write-Host '    Windows (PowerShell admin): Get-Disk | Where-Object PartitionStyle -eq RAW' -ForegroundColor DarkGray
+        Write-Host '      → Initialize-Disk -Number <n> -PartitionStyle GPT; New-Partition -DiskNumber <n> -UseMaximumSize -AssignDriveLetter | Format-Volume -FileSystem NTFS' -ForegroundColor DarkGray
+    }
+    else {
+        Write-Host '    Linux: lsblk  → identificar o disco novo (ex.: /dev/vdb)' -ForegroundColor DarkGray
+        Write-Host '      → mkfs.ext4 /dev/vdb; mkdir -p /data; mount /dev/vdb /data; fstab com UUID (blkid) e "nofail"' -ForegroundColor DarkGray
+    }
+}
+
+function Invoke-VolumeAttach {
+    param([Parameter(Mandatory)]$Volume, [Parameter(Mandatory)]$Vm)
+    $volId = "$(Get-Prop $Volume 'id')"
+    $vmId  = "$(Get-Prop $Vm 'id')"
+    $attachArgs = @('block-storage', 'volumes', 'attach', "--id=$volId", "--virtual-machine-id=$vmId")
+
+    Write-Info "Anexando '$(Get-Prop $Volume 'name')' → VM '$(Get-Prop $Vm 'name')'..."
+    Write-Host ('  ' + (Format-CommandLine (@($attachArgs) + (Get-GlobalArgs)))) -ForegroundColor DarkGray
+    $null = Invoke-Mgc $attachArgs
+
+    $vol = Wait-VolumeState -VolumeId $volId -TargetPattern '(?i)^in-use$|^attached' -Label 'ficar anexado (in-use)'
+    if ($vol) { Write-Ok "Volume anexado à VM '$(Get-Prop $Vm 'name')'." }
+    Write-Host "    Rollback (desmontar no SO antes!): mgc block-storage volumes detach --id=$volId --region=$script:Region" -ForegroundColor DarkGray
+    Show-AttachGuidance $Vm
+}
+
+function Select-VmForVolume([string]$Title, [string]$RequiredAz, [switch]$Optional) {
+    $vms = @(Get-MgcInstances)
+    if ($RequiredAz) {
+        $sameAz = @($vms | Where-Object { (Get-Prop $_ 'availability_zone') -eq $RequiredAz })
+        if ($sameAz.Count -lt $vms.Count) { Write-Info "Exibindo só VMs da zona $RequiredAz (volume e VM precisam estar na mesma AZ)." }
+        $vms = $sameAz
+    }
+    if ($Optional) { return (Select-Item -Items $vms -View Instance -Title $Title -Optional) }
+    return (Select-Item -Items $vms -View Instance -Title $Title)
+}
+
+function New-MgcVolumeInteractive {
+    Write-Title "Criar block storage  (região: $script:Region)"
+
+    # 1) VM primeiro: define a AZ do volume
+    Write-Info 'Carregando VMs...'
+    $vm = Select-VmForVolume -Title 'Selecione a VM onde anexar o volume (Enter = criar sem anexar)' -Optional
+
+    $az = ''
+    if ($vm) {
+        $az = "$(Get-Prop $vm 'availability_zone')"
+        if (-not $az) { Write-Warn 'A API não retornou a AZ da VM.' }
+    }
+    if (-not $az) {
+        $az = (Read-Host 'Zona de disponibilidade do volume (ex.: br-se1-a) [Enter=automática]').Trim()
+    }
+
+    # 2) Nome e tamanho
+    Write-Info 'Carregando volumes existentes...'
+    $suggested = if ($vm) { "$(Get-Prop $vm 'name')-data01" } else { '' }
+    if ($suggested.Length -gt 50) { $suggested = '' }
+    $name = Read-VolumeName (Get-MgcVolumes) $suggested
+    $size = Read-VolumeSize
+
+    # 3) Tipo (filtra pelos tipos disponíveis na AZ, quando a API informa)
+    Write-Info 'Carregando tipos de volume...'
+    $types = @((Get-MgcVolumeTypes) | Where-Object { (Get-Prop $_ 'status') -notmatch '(?i)deprecated|deleted|inactive' })
+    if ($az) {
+        $typesAz = @($types | Where-Object {
+            $z = @(Get-Prop $_ 'availability_zones' @())
+            $z.Count -eq 0 -or $z -contains $az
+        })
+        if ($typesAz.Count -gt 0) { $types = $typesAz } else { Write-Warn "Nenhum tipo declara a zona $az; exibindo todos." }
+    }
+    $type = Select-Item -Items $types -View VolumeType -Title 'Selecione o tipo de volume'
+
+    $encrypted = Read-YesNo 'Volume criptografado?' $false
+
+    # ── Monta argumentos ────────────────────────────────────────────────────
+    $createArgs = @(
+        'block-storage', 'volumes', 'create',
+        "--name=$name",
+        "--size=$size",
+        "--type.id=$(Get-Prop $type 'id')"
+    )
+    if ($az)        { $createArgs += "--availability-zone=$az" }
+    if ($encrypted) { $createArgs += '--encrypted=true' }
+
+    Write-Title 'Resumo  [BAIXO IMPACTO — gera custo; rollback = detach + delete]'
+    [pscustomobject][ordered]@{
+        'Região'        = $script:Region
+        'Nome'          = $name
+        'Tamanho'       = "$size GB"
+        'Tipo'          = "$(Get-Prop $type 'name') ($(Get-Prop $type 'id'))"
+        'Zona'          = $(if ($az) { $az } else { '(automática)' })
+        'Criptografado' = $encrypted
+        'Anexar na VM'  = $(if ($vm) { "$(Get-Prop $vm 'name') ($(Get-Prop $vm 'id'))" } else { '(não anexar)' })
+    } | Format-List | Out-Host
+
+    Write-Host 'Comando(s):' -ForegroundColor DarkGray
+    Write-Host ('  ' + (Format-CommandLine (@($createArgs) + (Get-GlobalArgs)))) -ForegroundColor DarkGray
+    if ($vm) {
+        Write-Host ('  ' + (Format-CommandLine (@('block-storage', 'volumes', 'attach', '--id=<id-do-volume>', "--virtual-machine-id=$(Get-Prop $vm 'id')") + (Get-GlobalArgs)))) -ForegroundColor DarkGray
+    }
+
+    if ($DryRun) { Write-Warn 'DryRun ativo: nada foi criado.'; return }
+    if (-not (Read-YesNo 'Confirmar criação do volume?' $false)) { Write-Warn 'Criação abortada.'; return }
+
+    # ── Execução ────────────────────────────────────────────────────────────
+    $result = Invoke-Mgc $createArgs
+    $volId = "$(Get-Prop $result 'id')"
+    if (-not $volId) {
+        Write-Warn 'Create executado, mas o ID não veio na resposta:'
+        $result | ConvertTo-Json -Depth 10 | Out-Host
+        return
+    }
+    Write-Ok "Volume '$name' solicitado. ID: $volId"
+    Write-Host "    Rollback: mgc block-storage volumes delete --id=$volId --region=$script:Region" -ForegroundColor DarkGray
+
+    if (-not $vm) { return }
+
+    # Attach só depois do volume ficar disponível
+    $vol = Wait-VolumeState -VolumeId $volId -TargetPattern '(?i)^available$' -Label "ficar disponível"
+    if (-not $vol) {
+        Write-Warn "Volume não ficou 'available'. Anexe depois pela opção 4 do menu."
+        return
+    }
+    Invoke-VolumeAttach -Volume $vol -Vm $vm
+}
+
+function Add-MgcVolumeToVmInteractive {
+    Write-Title "Anexar volume existente a uma VM  (região: $script:Region)"
+
+    Write-Info 'Carregando volumes disponíveis (não anexados)...'
+    $free = @((Get-MgcVolumes) | Where-Object { (Get-Prop $_ 'state') -match '(?i)^available$' })
+    $vol = Select-Item -Items $free -View Volume -Title 'Selecione o volume'
+
+    $az = "$(Get-Prop $vol 'availability_zone')"
+    $vm = Select-VmForVolume -Title "Selecione a VM (volume: $(Get-Prop $vol 'name'))" -RequiredAz $az
+
+    Write-Title 'Resumo  [BAIXO IMPACTO — hot attach; rollback = detach]'
+    Write-Host "  Volume: $(Get-Prop $vol 'name') ($(Get-Prop $vol 'size') GB, $(Get-Prop $vol 'id'))"
+    Write-Host "  VM    : $(Get-Prop $vm 'name') ($(Get-Prop $vm 'id'))"
+
+    if ($DryRun) {
+        Write-Host ('  ' + (Format-CommandLine (@('block-storage', 'volumes', 'attach', "--id=$(Get-Prop $vol 'id')", "--virtual-machine-id=$(Get-Prop $vm 'id')") + (Get-GlobalArgs)))) -ForegroundColor DarkGray
+        Write-Warn 'DryRun ativo: nada foi anexado.'
+        return
+    }
+    if (-not (Read-YesNo 'Confirmar anexação?' $false)) { Write-Warn 'Abortado.'; return }
+    Invoke-VolumeAttach -Volume $vol -Vm $vm
+}
+
+#endregion
+
 #region ── Menu ───────────────────────────────────────────────────────────────
 
 function Show-Menu {
     Write-Title "MGC — Gerenciador de VMs   |   Região: $script:Region$(if ($DryRun) { '   |   DRY-RUN' })"
     @(
-        '  1) Criar VM',
-        '  2) Listar VMs',
-        '  3) Listar imagens',
-        '  4) Listar machine types (shapes)',
-        '  5) Listar VPCs',
-        '  6) Listar subnets de uma VPC',
-        '  7) Listar security groups',
-        '  8) Listar chaves SSH',
-        '  9) Trocar região',
-        '  0) Sair'
+        ' VMs',
+        '   1) Criar VM',
+        '   2) Listar VMs',
+        ' Block storage',
+        '   3) Criar block storage (e anexar a uma VM)',
+        '   4) Anexar volume existente a uma VM',
+        '   5) Listar volumes',
+        '   6) Listar tipos de volume',
+        ' Catálogo e rede',
+        '   7) Listar imagens',
+        '   8) Listar machine types (shapes)',
+        '   9) Listar VPCs',
+        '  10) Listar subnets de uma VPC',
+        '  11) Listar security groups',
+        '  12) Listar chaves SSH',
+        '',
+        '   R) Trocar região',
+        '   0) Sair'
     ) | ForEach-Object { Write-Host $_ }
 }
 
 function Invoke-MenuAction([string]$Choice) {
     switch ($Choice) {
-        '1' { New-MgcVmInteractive }
-        '2' { Show-List (Get-MgcInstances)      Instance      'VMs' }
-        '3' { Show-List (Get-MgcImages)         Image         'Imagens' }
-        '4' { Show-List (Get-MgcMachineTypes)   MachineType   'Machine types (shapes)' }
-        '5' { Show-List (Get-MgcVpcs)           Vpc           'VPCs' }
-        '6' {
+        '1'  { New-MgcVmInteractive }
+        '2'  { Show-List (Get-MgcInstances)      Instance      'VMs' }
+        '3'  { New-MgcVolumeInteractive }
+        '4'  { Add-MgcVolumeToVmInteractive }
+        '5'  { Show-List (Get-MgcVolumes)        Volume        'Volumes (block storage)' }
+        '6'  { Show-List (Get-MgcVolumeTypes)    VolumeType    'Tipos de volume' }
+        '7'  { Show-List (Get-MgcImages)         Image         'Imagens' }
+        '8'  { Show-List (Get-MgcMachineTypes)   MachineType   'Machine types (shapes)' }
+        '9'  { Show-List (Get-MgcVpcs)           Vpc           'VPCs' }
+        '10' {
             $vpc = Select-Item -Items (Get-MgcVpcs) -View Vpc -Title 'Selecione a VPC'
             Show-List (Get-MgcSubnets (Get-Prop $vpc 'id')) Subnet "Subnets da VPC $(Get-Prop $vpc 'name')"
         }
-        '7' { Show-List (Get-MgcSecurityGroups) SecurityGroup 'Security groups' }
-        '8' { Show-List (Get-MgcSshKeys)        SshKey        'Chaves SSH' }
-        '9' {
+        '11' { Show-List (Get-MgcSecurityGroups) SecurityGroup 'Security groups' }
+        '12' { Show-List (Get-MgcSshKeys)        SshKey        'Chaves SSH' }
+        { $_ -in 'r', 'R' } {
             Write-Host ("Regiões: " + ($script:Regions -join ', '))
             $r = (Read-Host "Nova região [Enter=$script:Region]").Trim()
             if ($r -eq '') { return }
