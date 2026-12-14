@@ -13,21 +13,40 @@ Script PowerShell interativo para **criar e consultar VMs na Magalu Cloud (MGC)*
 
 | Item | Detalhe |
 |---|---|
-| PowerShell | **7.3+** (`pwsh`). Obrigatório: o script passa JSON como argumento ao `mgc`; no Windows PowerShell 5.1 as aspas são removidas e o create falha |
+| PowerShell | Windows PowerShell **5.1** (nativo do Windows) ou PowerShell **7+** (`pwsh`). No 5.1 o script escapa as aspas do JSON automaticamente |
 | CLI `mgc` | Instalada e no PATH — [docs](https://docs.magalu.cloud/docs/devops-tools/cli-mgc/how-to/download-and-install) |
 | Autenticação | `mgc auth login` (padrão) **ou** `-UseApiKeyEnv` com `$env:MGC_API_KEY`. Nunca grave a chave no script/repositório |
 | Permissão | Usuário/API key com permissão de leitura em Network/VM e criação de instâncias no tenant |
 
+## Execução no Windows (política de execução)
+
+Script baixado da internet vem marcado (Mark-of-the-Web) e é bloqueado pela política `RemoteSigned`/`AllSigned` com o erro *"não está assinado digitalmente"*. Opções, da menos para a mais abrangente:
+
+```powershell
+# Opção A [BAIXO IMPACTO] — libera só este arquivo (remove a marca de download)
+Unblock-File -Path C:\mgc\New-MgcVm.ps1
+.\New-MgcVm.ps1
+
+# Opção B [BAIXO IMPACTO] — bypass só para esta janela do PowerShell (some ao fechar)
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+.\New-MgcVm.ps1
+
+# Opção C — chamada única, sem alterar nada
+powershell.exe -ExecutionPolicy Bypass -File C:\mgc\New-MgcVm.ps1 -DryRun
+```
+
+Não altere a política em `-Scope LocalMachine`; se houver GPO definindo `AllSigned`, use a opção C ou assine o script com o certificado de code signing da empresa.
+
 ## Uso
 
 ```powershell
-# Onde executar: estação do operador, pwsh, usuário logado no mgc
-pwsh ./New-MgcVm.ps1                      # região padrão br-se1
-pwsh ./New-MgcVm.ps1 -Region br-ne1
-pwsh ./New-MgcVm.ps1 -DryRun              # monta e mostra o comando, não cria
-pwsh ./New-MgcVm.ps1 -NoWait              # não acompanha o status após o create
-pwsh ./New-MgcVm.ps1 -UseApiKeyEnv        # usa $env:MGC_API_KEY (mascarada em tela/log)
-pwsh ./New-MgcVm.ps1 -Verbose             # mostra cada comando mgc executado
+# Onde executar: estação do operador, PowerShell 5.1 ou pwsh 7+, usuário logado no mgc
+.\New-MgcVm.ps1                           # região padrão br-se1
+.\New-MgcVm.ps1      -Region br-ne1
+.\New-MgcVm.ps1      -DryRun              # monta e mostra o comando, não cria
+.\New-MgcVm.ps1      -NoWait              # não acompanha o status após o create
+.\New-MgcVm.ps1      -UseApiKeyEnv        # usa $env:MGC_API_KEY (mascarada em tela/log)
+.\New-MgcVm.ps1      -Verbose             # mostra cada comando mgc executado
 ```
 
 ### Menu

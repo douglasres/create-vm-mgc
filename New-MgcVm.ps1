@@ -1,4 +1,4 @@
-#Requires -Version 7.3
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Criação interativa de VMs na Magalu Cloud (MGC) via CLI "mgc".
@@ -36,7 +36,7 @@
 
 .NOTES
     Pré-requisitos:
-      - PowerShell 7.3+ (necessário para passar JSON como argumento ao mgc sem perder aspas)
+      - Windows PowerShell 5.1 ou PowerShell 7+ (arquivo salvo em UTF-8 com BOM: obrigatório no 5.1)
       - CLI mgc instalada e no PATH
       - Autenticado: "mgc auth login" (ou -UseApiKeyEnv com $env:MGC_API_KEY)
     Repositório: https://github.com/douglasres/create-vm-mgc
@@ -54,8 +54,16 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-# Garante que JSON passado como argumento chegue intacto ao executável nativo
-$PSNativeCommandArgumentPassing = 'Standard'
+
+# Passagem de argumentos para executável nativo:
+#   pwsh 7.3+ → modo Standard preserva aspas do JSON
+#   5.1 / 7.0-7.2 → modo legado, o script escapa as aspas manualmente (ver Invoke-Mgc)
+$script:LegacyArgPassing = $PSVersionTable.PSVersion -lt [version]'7.3'
+if (-not $script:LegacyArgPassing) { $PSNativeCommandArgumentPassing = 'Standard' }
+
+# mgc emite UTF-8; no console do Windows o padrão é CP850/1252 (acentos quebram)
+$script:OrigOutputEncoding = [Console]::OutputEncoding
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
 $script:Region  = $Region
 $script:Regions = @('br-se1', 'br-ne1', 'br-mgl1')
@@ -115,17 +123,25 @@ function Invoke-Mgc {
     #>
     param([Parameter(Mandatory)][string[]]$CliArgs)
 
-    $full    = @($CliArgs) + (Get-GlobalArgs)
-    $errFile = [System.IO.Path]::GetTempFileName()
+    $full = @($CliArgs) + (Get-GlobalArgs)
+    Write-Verbose (Format-CommandLine $full)
+
+    # Windows PowerShell 5.1 / pwsh < 7.3 removem aspas internas ao chamar executável nativo.
+    # Escapa " como \" para o JSON chegar intacto ao mgc (Go usa regras de argv do Windows).
+    $native = if ($script:LegacyArgPassing) { @($full | ForEach-Object { $_ -replace '"', '\"' }) } else { $full }
+
+    # EAP=Continue localmente: no 5.1, stderr de nativo + EAP=Stop vira exceção na 1ª linha
+    $eapBackup = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
-        Write-Verbose (Format-CommandLine $full)
-        $stdout = & mgc @full 2> $errFile
-        $code   = $LASTEXITCODE
-        $stderr = (Get-Content -Raw -LiteralPath $errFile -ErrorAction SilentlyContinue)
+        $raw  = & mgc @native 2>&1
+        $code = $LASTEXITCODE
     }
     finally {
-        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+        $ErrorActionPreference = $eapBackup
     }
+    $stdout = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+    $stderr = (@($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() }) -join "`n")
 
     if ($code -ne 0) {
         $msg = if ($stderr) { $stderr.Trim() } else { ($stdout -join "`n").Trim() }
@@ -138,7 +154,15 @@ function Invoke-Mgc {
     $text = ($stdout -join "`n").Trim()
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
     # -NoEnumerate + vírgula: preserva arrays (inclusive de 1 item) sem desenrolar no pipeline
-    try   { $obj = ConvertFrom-Json -InputObject $text -Depth 50 -NoEnumerate }
+    try {
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            $obj = ConvertFrom-Json -InputObject $text -Depth 50 -NoEnumerate
+        }
+        else {
+            # 5.1 já não enumera arrays e não tem -Depth/-NoEnumerate
+            $obj = ConvertFrom-Json -InputObject $text
+        }
+    }
     catch { throw "Saída do mgc não é JSON válido:`n$text" }
     return , $obj
 }
@@ -579,6 +603,7 @@ try {
 }
 finally {
     Stop-Transcript | Out-Null
+    try { [Console]::OutputEncoding = $script:OrigOutputEncoding } catch { }
     Write-Info "Log da sessão: $logFile"
 }
 
