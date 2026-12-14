@@ -674,7 +674,8 @@ function Invoke-VolumeAttach {
 }
 
 function Select-VmForVolume([string]$Title, [string]$RequiredAz, [switch]$Optional) {
-    $vms = @(Get-MgcInstances)
+    # (Get-X) | Where → desenrola a lista; @(Get-X) criaria um array com 1 item (a lista inteira)
+    $vms = @((Get-MgcInstances) | Where-Object { $null -ne $_ })
     if ($RequiredAz) {
         $sameAz = @($vms | Where-Object { (Get-Prop $_ 'availability_zone') -eq $RequiredAz })
         if ($sameAz.Count -lt $vms.Count) { Write-Info "Exibindo só VMs da zona $RequiredAz (volume e VM precisam estar na mesma AZ)." }
