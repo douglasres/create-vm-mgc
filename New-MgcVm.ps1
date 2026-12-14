@@ -26,6 +26,9 @@
     Usa a API key da variável de ambiente MGC_API_KEY (--api-key) em vez da sessão
     do "mgc auth login". A chave nunca é exibida (é mascarada no log/tela).
 
+.PARAMETER DebugJson
+    Exibe o JSON bruto de cada resposta do mgc (diagnóstico de campos/colunas vazias).
+
 .PARAMETER WaitTimeoutMinutes
     Tempo máximo acompanhando o status da VM até "running". Padrão: 10.
 
@@ -49,8 +52,10 @@ param(
     [switch]$NoWait,
     [switch]$UseApiKeyEnv,
     [ValidateRange(1, 60)]
-    [int]$WaitTimeoutMinutes = 10
+    [int]$WaitTimeoutMinutes = 10,
+    [switch]$DebugJson
 )
+$script:DebugJson = [bool]$DebugJson
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -153,6 +158,12 @@ function Invoke-Mgc {
 
     $text = ($stdout -join "`n").Trim()
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    if ($script:DebugJson) {
+        $preview = if ($text.Length -gt 3000) { $text.Substring(0, 3000) + "`n... (truncado, $($text.Length) chars)" } else { $text }
+        Write-Host "---- JSON bruto: $($CliArgs -join ' ') ----" -ForegroundColor DarkYellow
+        Write-Host $preview -ForegroundColor DarkYellow
+        Write-Host '---------------------------------------------' -ForegroundColor DarkYellow
+    }
     # -NoEnumerate + vírgula: preserva arrays (inclusive de 1 item) sem desenrolar no pipeline
     try {
         if ($PSVersionTable.PSVersion.Major -ge 7) {
@@ -174,11 +185,18 @@ function Get-Items {
     #>
     param($Response)
     if ($null -eq $Response) { return , @() }
-    if ($Response -is [array]) { return , $Response }
-    $arrayProp = $Response.PSObject.Properties |
-        Where-Object { $_.Value -is [array] } |
-        Select-Object -First 1
-    if ($arrayProp) { return , @($arrayProp.Value) }
+    if ($Response -is [array]) { return , @($Response | Where-Object { $null -ne $_ }) }
+
+    $props = @($Response.PSObject.Properties)
+    $arrayProp = $props | Where-Object { $_.Value -is [array] } | Select-Object -First 1
+    if ($arrayProp) { return , @($arrayProp.Value | Where-Object { $null -ne $_ }) }
+
+    # Envelope sem lista (ex.: {"meta":{...}} ou {"instances":null} quando não há itens).
+    # Só trata como item único se parecer um recurso (tem "id").
+    if (-not ($props | Where-Object { $_.Name -eq 'id' })) {
+        Write-Verbose ("Resposta sem lista reconhecível (campos: " + (($props | ForEach-Object Name) -join ', ') + ') → tratada como vazia.')
+        return , @()
+    }
     return , @($Response)
 }
 

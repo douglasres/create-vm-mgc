@@ -53,6 +53,7 @@ cd C:\mgc
 | `contém uma instrução "#requires" do Windows PowerShell 7.3` | Cópia antiga do script (versões anteriores exigiam PS 7.3) | Baixar de novo (passos 1 a 3) |
 | `O termo 'pwsh' não é reconhecido` | PowerShell 7 não instalado | Não é necessário: execute `.\New-MgcVm.ps1` direto no 5.1 |
 | `mgc` não encontrado | `mgc.exe` fora do PATH e fora da pasta atual | Executar de dentro da pasta do `mgc.exe` ou adicioná-la ao PATH |
+| Lista com linha em branco / colunas vazias | Formato de resposta da API diferente do esperado | Rodar com `-DebugJson` e ajustar os campos nas *Views* do script |
 | Erro 401 / token | Sessão do `mgc` expirada | `mgc auth login` |
 | Parse error com caracteres estranhos (`â€”`) | Arquivo salvo sem BOM (copiado/colado ou editado em editor que remove BOM) | Baixar de novo pelo passo 1; ao editar, salvar como **UTF-8 com BOM** |
 
@@ -85,6 +86,7 @@ Não altere a política em `-Scope LocalMachine`; se houver GPO definindo `AllSi
 .\New-MgcVm.ps1      -NoWait              # não acompanha o status após o create
 .\New-MgcVm.ps1      -UseApiKeyEnv        # usa $env:MGC_API_KEY (mascarada em tela/log)
 .\New-MgcVm.ps1      -Verbose             # mostra cada comando mgc executado
+.\New-MgcVm.ps1      -DebugJson           # mostra o JSON bruto de cada resposta (diagnóstico de colunas vazias)
 ```
 
 ### Menu
