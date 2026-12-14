@@ -18,9 +18,45 @@ Script PowerShell interativo para **criar e consultar VMs na Magalu Cloud (MGC)*
 | Autenticação | `mgc auth login` (padrão) **ou** `-UseApiKeyEnv` com `$env:MGC_API_KEY`. Nunca grave a chave no script/repositório |
 | Permissão | Usuário/API key com permissão de leitura em Network/VM e criação de instâncias no tenant |
 
-## Execução no Windows (política de execução)
+## Instalação e execução no Windows (método validado)
 
-Script baixado da internet vem marcado (Mark-of-the-Web) e é bloqueado pela política `RemoteSigned`/`AllSigned` com o erro *"não está assinado digitalmente"*. Opções, da menos para a mais abrangente:
+Validado em **Windows PowerShell 5.1.26100** (sem `pwsh` instalado), com `mgc.exe` na mesma pasta do script (`C:\mgc`). Rodando de dentro dessa pasta, o script acha o `mgc.exe` sem precisar alterar o PATH.
+
+```powershell
+# Onde: estação do operador | Windows PowerShell 5.1 | pasta C:\mgc | usuário logado no mgc (mgc auth login)
+
+# 1) [BAIXO IMPACTO] Baixa/atualiza o script (sobrescreve só o New-MgcVm.ps1)
+Invoke-WebRequest -UseBasicParsing `
+  -Uri 'https://raw.githubusercontent.com/douglasres/create-vm-mgc/main/New-MgcVm.ps1' `
+  -OutFile 'C:\mgc\New-MgcVm.ps1'
+
+# 2) [BAIXO IMPACTO] Remove a marca de download (Mark-of-the-Web) só deste arquivo
+Unblock-File -Path C:\mgc\New-MgcVm.ps1
+
+# 3) [LEITURA] Confere a versão — a 1ª linha deve ser: #Requires -Version 5.1
+Get-Content C:\mgc\New-MgcVm.ps1 -TotalCount 1
+
+# 4) [LEITURA] Primeiro teste sem criar nada
+cd C:\mgc
+.\New-MgcVm.ps1 -DryRun
+```
+
+> Para atualizar o script no futuro, repita os passos 1 a 3. Se o repositório estiver privado (404 no passo 1), baixe pelo navegador: GitHub → `New-MgcVm.ps1` → **Download raw file** → salve em `C:\mgc`, substituindo o anterior.
+
+### Erros conhecidos
+
+| Erro | Causa | Solução |
+|---|---|---|
+| `não está assinado digitalmente` / `PSSecurityException` | Arquivo baixado da internet com Mark-of-the-Web + política `RemoteSigned`/`AllSigned` | `Unblock-File` (passo 2) |
+| `contém uma instrução "#requires" do Windows PowerShell 7.3` | Cópia antiga do script (versões anteriores exigiam PS 7.3) | Baixar de novo (passos 1 a 3) |
+| `O termo 'pwsh' não é reconhecido` | PowerShell 7 não instalado | Não é necessário: execute `.\New-MgcVm.ps1` direto no 5.1 |
+| `mgc` não encontrado | `mgc.exe` fora do PATH e fora da pasta atual | Executar de dentro da pasta do `mgc.exe` ou adicioná-la ao PATH |
+| Erro 401 / token | Sessão do `mgc` expirada | `mgc auth login` |
+| Parse error com caracteres estranhos (`â€”`) | Arquivo salvo sem BOM (copiado/colado ou editado em editor que remove BOM) | Baixar de novo pelo passo 1; ao editar, salvar como **UTF-8 com BOM** |
+
+### Política de execução — alternativas
+
+Se o `Unblock-File` não bastar (ex.: GPO com `AllSigned`), opções da menos para a mais abrangente:
 
 ```powershell
 # Opção A [BAIXO IMPACTO] — libera só este arquivo (remove a marca de download)
