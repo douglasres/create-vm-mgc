@@ -55,6 +55,8 @@ cd C:\mgc
 | `mgc` não encontrado / `Suggestion [3,General]` | Versão antiga do script procurava só no PATH | Baixar de novo: o script agora acha o `mgc.exe` no PATH, na pasta atual ou na pasta do script |
 | Lista com linha em branco / colunas vazias | Formato de resposta da API diferente do esperado | Rodar com `-DebugJson` e ajustar os campos nas *Views* do script |
 | `WARNING: You are creating a volume WITHOUT encryption ... user denied` | A CLI faz um prompt próprio, que fica invisível com a saída capturada e é negado | Corrigido: após a confirmação no script, os comandos de criação/attach vão com `--no-confirm` |
+| `unknown flag: --region` em `profile ssh-keys` | Comandos de conta (`profile`) não aceitam `--region` | Corrigido: o script não envia `--region` nesses comandos |
+| `400 You must provide a ssh key name for linux machines` | Imagem Linux sem chave SSH | Corrigido: a chave passou a ser obrigatória para Linux, com opção de cadastrar na hora |
 | Erro 401 / token | Sessão do `mgc` expirada | `mgc auth login` |
 | Parse error com caracteres estranhos (`â€”`) | Arquivo salvo sem BOM (copiado/colado ou editado em editor que remove BOM) | Baixar de novo pelo passo 1; ao editar, salvar como **UTF-8 com BOM** |
 
@@ -119,8 +121,8 @@ Não altere a política em `-Scope LocalMachine`; se houver GPO definindo `AllSi
 2. **VPC** → 3. **Subnet** (somente as da VPC escolhida) → 4. **Security group(s)** (seleção múltipla: `1,3`).
 5. **Imagem** (oculta deprecated) → 6. **Machine type / shape** (vCPU, RAM GB, disco GB, GPU).
 7. **IP público** (padrão: não).
-8. **Chave SSH** (somente para imagens não-Windows; opcional).
-9. **Zona de disponibilidade** — sugere a zona da subnet quando a API informa; `-` = automática.
+8. **Chave SSH**: **obrigatória para imagens Linux** (a MGC recusa o create sem ela). Escolha uma chave já cadastrada ou cadastre uma nova na hora: use um `.pub` de `~/.ssh` ou gere uma ed25519 com `ssh-keygen`. A chave privada não sai da estação.
+9. **Zona de disponibilidade**: sugere a zona da subnet quando a API informa; `-` = automática. A zona curta (`a`) é convertida para `br-se1-a`.
 10. **Resumo + comando completo** → confirmação explícita (padrão: **não**).
 11. Acompanha o status até `running` (timeout configurável via `-WaitTimeoutMinutes`, padrão 10) e imprime os detalhes da VM.
 

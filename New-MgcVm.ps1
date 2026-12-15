@@ -122,8 +122,9 @@ function Test-Prerequisites {
     }
 }
 
-function Get-GlobalArgs {
-    $g = @("--region=$script:Region", '-o', 'json', '--raw')
+function Get-GlobalArgs([switch]$NoRegion) {
+    # Comandos globais da conta (ex.: 'profile ssh-keys') não aceitam --region
+    $g = if ($NoRegion) { @('-o', 'json', '--raw') } else { @("--region=$script:Region", '-o', 'json', '--raw') }
     if ($UseApiKeyEnv) { $g += "--api-key=$($env:MGC_API_KEY)" }
     return $g
 }
@@ -147,10 +148,11 @@ function Invoke-Mgc {
         # Pula prompts da própria CLI (ex.: aviso de volume sem criptografia).
         # Usar SÓ depois da confirmação explícita no script: com a saída capturada,
         # o prompt do mgc não aparece e é respondido como "não" (user denied).
-        [switch]$NoConfirm
+        [switch]$NoConfirm,
+        [switch]$NoRegion
     )
 
-    $full = @($CliArgs) + (Get-GlobalArgs)
+    $full = @($CliArgs) + (Get-GlobalArgs -NoRegion:$NoRegion)
     if ($NoConfirm) { $full += '--no-confirm' }
     Write-Verbose (Format-CommandLine $full)
 
@@ -169,7 +171,8 @@ function Invoke-Mgc {
         $ErrorActionPreference = $eapBackup
     }
     $stdout = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
-    $stderr = (@($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() }) -join "`n")
+    $stderr = (@($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() } |
+        Where-Object { $_ -and $_.Trim() -ne 'System.Management.Automation.RemoteException' }) -join "`n")
 
     if ($code -ne 0) {
         $msg = if ($stderr) { $stderr.Trim() } else { ($stdout -join "`n").Trim() }
@@ -250,7 +253,7 @@ function Get-MgcSubnets([string]$VpcId) {
     Get-Items (Invoke-Mgc @('network', 'vpcs', 'subnets', 'list', "--vpc-id=$VpcId"))
 }
 function Get-MgcSecurityGroups { Get-Items (Invoke-Mgc @('network', 'security-groups', 'list')) }
-function Get-MgcSshKeys        { Get-Items (Invoke-Mgc @('profile', 'ssh-keys', 'list')) }
+function Get-MgcSshKeys        { Get-Items (Invoke-Mgc @('profile', 'ssh-keys', 'list') -NoRegion) }
 function Get-MgcVolumes        { Get-Items (Invoke-Mgc @('block-storage', 'volumes', 'list')) }
 function Get-MgcVolumeTypes    { Get-Items (Invoke-Mgc @('block-storage', 'volume-types', 'list')) }
 
@@ -444,6 +447,12 @@ function Select-Item {
     }
 }
 
+function Read-Line([string]$Prompt) {
+    $v = Read-Host $Prompt
+    if ($null -eq $v) { return '' }
+    return $v.Trim()
+}
+
 function Read-YesNo([string]$Question, [bool]$Default = $false) {
     $suffix = if ($Default) { '[S/n]' } else { '[s/N]' }
     while ($true) {
@@ -499,6 +508,86 @@ function Wait-VmRunning([string]$InstanceId) {
     return $null
 }
 
+function ConvertTo-FullAz([string]$Zone) {
+    # Algumas respostas trazem só a letra da zona ("a"); a API espera "br-se1-a"
+    if ([string]::IsNullOrWhiteSpace($Zone)) { return '' }
+    $Zone = $Zone.Trim()
+    if ($Zone -match '^[a-z]$') { return "$script:Region-$Zone" }
+    return $Zone
+}
+
+function Register-MgcSshKey([string]$VmName) {
+    <#
+      Cadastra uma chave pública na conta MGC.
+      Origem: arquivo .pub existente em ~/.ssh ou chave nova gerada com ssh-keygen (ed25519).
+      A chave PRIVADA nunca sai da estação.
+    #>
+    $sshDir = Join-Path $HOME '.ssh'
+    $pubs = @(Get-ChildItem -Path $sshDir -Filter '*.pub' -ErrorAction Ignore)
+
+    Write-Host ''
+    Write-Host 'Cadastrar chave SSH na MGC:' -ForegroundColor Gray
+    $i = 0
+    foreach ($f in $pubs) { $i++; Write-Host ("  {0}) usar {1}" -f $i, $f.FullName) }
+    Write-Host '  g) gerar chave nova (ssh-keygen ed25519)'
+    Write-Host '  q) cancelar'
+    $ans = (Read-Line 'Opção')
+    if ($ans -eq 'q') { throw [MgcCancelException]::new() }
+
+    if ($ans -eq 'g') {
+        $keygen = Resolve-Exe 'ssh-keygen'
+        if (-not $keygen) { throw 'ssh-keygen não encontrado (instale o recurso "Cliente OpenSSH" do Windows).' }
+        New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+        $keyPath = Join-Path $sshDir "mgc_$VmName"
+        if (Test-Path $keyPath) { throw "Já existe $keyPath. Use a opção do arquivo .pub existente." }
+        Write-Info "Gerando $keyPath (defina uma passphrase quando solicitado)..."
+        & $keygen -t ed25519 -f $keyPath -C "mgc-$VmName"
+        if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen falhou.' }
+        $pubFile = "$keyPath.pub"
+    }
+    else {
+        $n = 0
+        if (-not [int]::TryParse($ans, [ref]$n) -or $n -lt 1 -or $n -gt $pubs.Count) { throw 'Opção inválida.' }
+        $pubFile = $pubs[$n - 1].FullName
+    }
+
+    $pub = (Get-Content -Raw -LiteralPath $pubFile).Trim()
+    if ($pub -notmatch '^(ssh-(rsa|dss|ed25519)|ecdsa-sha|sk-)') { throw "Conteúdo de $pubFile não parece chave pública SSH." }
+
+    $default = "mgc-$VmName"
+    $keyName = Read-Line "Nome da chave na MGC (até 45) [Enter=$default]"
+    if (-not $keyName) { $keyName = $default }
+    if ($keyName.Length -gt 45) { $keyName = $keyName.Substring(0, 45) }
+
+    if ($DryRun) {
+        Write-Warn "DryRun: a chave '$keyName' NÃO foi cadastrada (o create vai referenciá-la)."
+        return [pscustomobject]@{ name = $keyName; id = '(dry-run)' }
+    }
+    Write-Info "Cadastrando chave '$keyName' [BAIXO IMPACTO; rollback: mgc profile ssh-keys delete]..."
+    $null = Invoke-Mgc @('profile', 'ssh-keys', 'create', "--name=$keyName", "--key=$pub") -NoRegion -NoConfirm
+    Write-Ok "Chave '$keyName' cadastrada. Privada: $($pubFile -replace '\.pub$','')"
+    return [pscustomobject]@{ name = $keyName; id = '' }
+}
+
+function Select-OrRegisterSshKey([string]$VmName) {
+    Write-Info 'Carregando chaves SSH da conta (obrigatória para imagens Linux)...'
+    $keys = @()
+    try { $keys = @((Get-MgcSshKeys) | Where-Object { $null -ne $_ }) }
+    catch { Write-Warn "Não foi possível listar chaves SSH: $($_.Exception.Message)" }
+
+    if ($keys.Count -gt 0) {
+        $use = Read-Line "Há $($keys.Count) chave(s) cadastrada(s). [E]xistente ou [N]ova? (q=cancelar) [Enter=E]"
+        if ($use -eq 'q') { throw [MgcCancelException]::new() }
+        if ($use -notmatch '^[nN]') {
+            return (Select-Item -Items $keys -View SshKey -Title 'Selecione a chave SSH')
+        }
+    }
+    else {
+        Write-Warn 'Nenhuma chave SSH cadastrada na conta: vamos cadastrar uma.'
+    }
+    return (Register-MgcSshKey -VmName $VmName)
+}
+
 function New-MgcVmInteractive {
     Write-Title "Criar nova VM  (região: $script:Region)"
 
@@ -528,10 +617,8 @@ function New-MgcVmInteractive {
     $isWindows = (Get-Prop $image 'platform', 'name') -match '(?i)windows'
     $sshKey = $null
     if (-not $isWindows) {
-        Write-Info 'Carregando chaves SSH (imagens Linux normalmente exigem chave)...'
-        try   { $sshKey = Select-Item -Items (Get-MgcSshKeys) -View SshKey -Title 'Selecione a chave SSH' -Optional }
-        catch [MgcCancelException] { throw }
-        catch { Write-Warn "Não foi possível listar chaves SSH: $($_.Exception.Message)" }
+        # A MGC exige chave SSH para imagens Linux (400: "You must provide a ssh key name for linux machines")
+        $sshKey = Select-OrRegisterSshKey -VmName $name
     }
 
     $suggestedAz = "$(Get-Prop $subnet 'zone', 'availability_zone')"
@@ -539,6 +626,7 @@ function New-MgcVmInteractive {
     $az = ([string](Read-Host $azPrompt)).Trim()
     if ($az -eq '' -and $suggestedAz) { $az = $suggestedAz }
     if ($az -eq '-') { $az = '' }
+    $az = ConvertTo-FullAz $az
 
     # ── Monta argumentos ────────────────────────────────────────────────────
     $subnetsJson = ConvertTo-Json -Compress -InputObject @(@{ id = (Get-Prop $subnet 'id') })
