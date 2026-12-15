@@ -94,12 +94,28 @@ class MgcCancelException : System.Exception {
 
 #region ── Wrapper da CLI mgc ─────────────────────────────────────────────────
 
+function Resolve-Exe {
+    <#
+      Caminho completo de um executável: PATH → pasta atual → pasta do script.
+      -ErrorAction Ignore evita a "Suggestion" do PowerShell ao sair.
+    #>
+    param([string]$Name)
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    foreach ($c in @((Join-Path (Get-Location).Path "$Name.exe"), (Join-Path $PSScriptRoot "$Name.exe"))) {
+        if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+    }
+    return $null
+}
+
 function Test-Prerequisites {
-    if (-not (Get-Command mgc -ErrorAction SilentlyContinue)) {
-        Write-Err 'CLI "mgc" não encontrada no PATH.'
+    $script:MgcExe = Resolve-Exe 'mgc'
+    if (-not $script:MgcExe) {
+        Write-Err 'CLI "mgc" não encontrada no PATH, na pasta atual nem na pasta do script.'
         Write-Host '    Instalação: https://docs.magalu.cloud/docs/devops-tools/cli-mgc/how-to/download-and-install'
         exit 1
     }
+    Write-Verbose "mgc: $script:MgcExe"
     if ($UseApiKeyEnv -and [string]::IsNullOrWhiteSpace($env:MGC_API_KEY)) {
         Write-Err '-UseApiKeyEnv informado, mas $env:MGC_API_KEY está vazia.'
         exit 1
@@ -146,7 +162,7 @@ function Invoke-Mgc {
     $eapBackup = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $raw  = & mgc @native 2>&1
+        $raw  = & $script:MgcExe @native 2>&1
         $code = $LASTEXITCODE
     }
     finally {

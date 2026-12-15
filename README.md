@@ -52,7 +52,7 @@ cd C:\mgc
 | `não está assinado digitalmente` / `PSSecurityException` | Arquivo baixado da internet com Mark-of-the-Web + política `RemoteSigned`/`AllSigned` | `Unblock-File` (passo 2) |
 | `contém uma instrução "#requires" do Windows PowerShell 7.3` | Cópia antiga do script (versões anteriores exigiam PS 7.3) | Baixar de novo (passos 1 a 3) |
 | `O termo 'pwsh' não é reconhecido` | PowerShell 7 não instalado | Não é necessário: execute `.\New-MgcVm.ps1` direto no 5.1 |
-| `mgc` não encontrado | `mgc.exe` fora do PATH e fora da pasta atual | Executar de dentro da pasta do `mgc.exe` ou adicioná-la ao PATH |
+| `mgc` não encontrado / `Suggestion [3,General]` | Versão antiga do script procurava só no PATH | Baixar de novo: o script agora acha o `mgc.exe` no PATH, na pasta atual ou na pasta do script |
 | Lista com linha em branco / colunas vazias | Formato de resposta da API diferente do esperado | Rodar com `-DebugJson` e ajustar os campos nas *Views* do script |
 | `WARNING: You are creating a volume WITHOUT encryption ... user denied` | A CLI faz um prompt próprio, que fica invisível com a saída capturada e é negado | Corrigido: após a confirmação no script, os comandos de criação/attach vão com `--no-confirm` |
 | Erro 401 / token | Sessão do `mgc` expirada | `mgc auth login` |
